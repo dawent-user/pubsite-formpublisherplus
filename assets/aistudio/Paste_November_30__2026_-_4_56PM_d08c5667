@@ -1,0 +1,781 @@
+// ===== 7_QuotaManager.gs =====
+
+class QuotaManager {
+	static get FREE_LIMIT() {
+		return COUNT_FREE_LIMIT;
+	}
+	static get FREE_TEMPLATE_LIMIT() {
+		return COUNT_FREE_TEMPLATE_LIMIT;
+	}
+	static get PRO_TEMPLATE_LIMIT() {
+		return COUNT_PRO_TEMPLATE_LIMIT;
+	}
+
+	static refreshCache() {
+		CacheService.getUserCache().remove(OPENTEMPLY_PRO_STATUS);
+	}
+
+	static clearCache() {
+		CacheService.getUserCache().remove(OPENTEMPLY_PRO_STATUS);
+	}
+
+	static getCachedStatus_(forceApiCheck = false) {
+		const cache = CacheService.getUserCache();
+		let cachedString = forceApiCheck ? null : cache.get(OPENTEMPLY_PRO_STATUS);
+
+		if (!cachedString) {
+			const apiResult = isActive_();
+
+			const statusObj = {
+				active: apiResult.active === true,
+				userType: apiResult.userType || (apiResult.active ? "paid" : "free")
+			};
+
+			cachedString = JSON.stringify(statusObj);
+			cache.put(OPENTEMPLY_PRO_STATUS, cachedString, 21600);
+		}
+
+		try {
+			return JSON.parse(cachedString);
+		} catch (e) {
+			return {
+				active: false,
+				userType: "free"
+			};
+		}
+	}
+
+	static isProUser(forceApiCheck = false) {
+		return this.getCachedStatus_(forceApiCheck).active;
+	}
+
+	static getUserTier(forceApiCheck = false) {
+		return this.getCachedStatus_(forceApiCheck).userType;
+	}
+
+	static getCurrentUsage_(props) {
+		const rawData = props.getProperty(OPENTEMPLY_MONTHLY_USAGE);
+		const currentMonth = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "yyyy-MM");
+		let quotaObj = {
+			month: currentMonth,
+			used: 0,
+			templates: []
+		};
+
+		if (rawData) {
+			try {
+				const parsed = JSON.parse(rawData);
+				if (parsed.month === currentMonth) {
+					quotaObj.used = parsed.used || 0;
+					quotaObj.templates = parsed.templates || [];
+
+					// Anomaly Correction: If a Pro user generated thousands of labels this month 
+					// and then expired/downgraded, their usage will be mathematically > the free limit.
+					// We reset it to 0 so they get a fresh Free tier for the remainder of the month.
+					if (!this.isProUser()) {
+						if (quotaObj.used > this.FREE_LIMIT) {
+							quotaObj.used = 0;
+						}
+						if (quotaObj.templates.length > this.FREE_TEMPLATE_LIMIT) {
+							quotaObj.templates = [];
+						}
+					}
+					// Note: We intentionally do NOT reset Pro users if they somehow exceed 25 
+					// (e.g. via race conditions), so they stay safely locked.
+				}
+			} catch (e) {}
+		}
+		return quotaObj;
+	}
+
+	static checkTemplate(catalogKey, templateId) {
+		const isPro = this.isProUser();
+		const props = PropertiesService.getUserProperties();
+		const quotaObj = this.getCurrentUsage_(props);
+
+		if (catalogKey && templateId) {
+			const catalogData = CATALOG_DATA[catalogKey] || {};
+			const internalId = catalogData.internal_id;
+			const templateKey = internalId + "/" + templateId;
+
+			if (!quotaObj.templates.includes(templateKey)) {
+				const templateLimit = isPro ? this.PRO_TEMPLATE_LIMIT : this.FREE_TEMPLATE_LIMIT;
+
+				if (quotaObj.templates.length >= templateLimit) {
+					return {
+						allowed: false,
+						message: isPro ?
+							`You have reached your Pro limit of ${this.PRO_TEMPLATE_LIMIT} unique templates this month. Please contact support@opentemply.com` :
+							`You have reached your free limit of ${this.FREE_TEMPLATE_LIMIT} unique templates this month. Please upgrade to Pro to unlock more templates.`
+					};
+				}
+			}
+		}
+
+		// Only enforce the label usage volume limit on Free users
+		if (!isPro && quotaObj.used >= this.FREE_LIMIT) {
+			return {
+				allowed: false,
+				message: `You have reached your free limit of ${this.FREE_LIMIT} labels this month. Please upgrade to Pro to continue.`
+			};
+		}
+
+		return {
+			allowed: true,
+			message: ""
+		};
+	}
+
+	static consumeTemplate(catalogKey, templateId) {
+		if (!catalogKey || !templateId) return;
+
+		const lock = LockService.getUserLock();
+		try {
+			lock.waitLock(5000);
+			const props = PropertiesService.getUserProperties();
+			const quotaObj = this.getCurrentUsage_(props);
+
+			const catalogData = CATALOG_DATA[catalogKey] || {};
+			const internalId = catalogData.internal_id;
+			const templateKey = internalId + "/" + templateId;
+
+			if (!quotaObj.templates.includes(templateKey)) {
+				quotaObj.templates.push(templateKey);
+				props.setProperty(OPENTEMPLY_MONTHLY_USAGE, JSON.stringify(quotaObj));
+			}
+		} catch (e) {
+			// System busy, silent catch safely
+		} finally {
+			lock.releaseLock();
+		}
+	}
+
+	static consumeMerge(cost) {
+		const isPro = this.isProUser();
+		const lock = LockService.getUserLock();
+
+		try {
+			lock.waitLock(5000);
+			const props = PropertiesService.getUserProperties();
+
+			if (!isPro) {
+				const quotaObj = this.getCurrentUsage_(props);
+				const remaining = Math.max(0, this.FREE_LIMIT - quotaObj.used);
+
+				if (cost > remaining) {
+					return {
+						allowed: false,
+						message: `You have ${remaining} free labels remaining this month, but this merge requires ${cost} labels. Please adjust your 𝗦𝘁𝗮𝗿𝘁 𝗥𝗼𝘄 and 𝗘𝗻𝗱 𝗥𝗼𝘄 to fit within your remaining limit, or upgrade to Pro.`
+					};
+				}
+
+				quotaObj.used += cost;
+				props.setProperty(OPENTEMPLY_MONTHLY_USAGE, JSON.stringify(quotaObj));
+			}
+
+			let lifetimeUsed = parseInt(props.getProperty(OPENTEMPLY_LIFETIME_USAGE) || "0", 10);
+			lifetimeUsed += cost;
+			props.setProperty(OPENTEMPLY_LIFETIME_USAGE, lifetimeUsed.toString());
+
+			return {
+				allowed: true,
+				message: ""
+			};
+
+		} catch (e) {
+			return {
+				allowed: false,
+				message: "System is busy processing another request. Please try again in a few seconds."
+			};
+		} finally {
+			lock.releaseLock();
+		}
+	}
+
+	static getQuotaStatus() {
+		const userEmail = Session.getEffectiveUser().getEmail();
+		const props = PropertiesService.getUserProperties();
+
+		const apiResult = isActive_();
+
+		const statusObj = {
+			active: apiResult.active === true,
+			userType: apiResult.userType || (apiResult.active ? "paid" : "free")
+		};
+		CacheService.getUserCache().put(OPENTEMPLY_PRO_STATUS, JSON.stringify(statusObj), 21600);
+
+		if (apiResult.active) {
+			return JSON.stringify({
+				email: userEmail,
+				isPro: true,
+				limit: "Unlimited",
+				used: 0,
+				nextBilling: apiResult.nextBilling,
+				expiry: apiResult.expiry,
+				subscriptions: apiResult.subscriptions
+			});
+		} else {
+			const quotaObj = this.getCurrentUsage_(props);
+			return JSON.stringify({
+				email: userEmail,
+				isPro: false,
+				limit: this.FREE_LIMIT,
+				used: quotaObj.used,
+				expiry: apiResult.expiry,
+				subscriptions: apiResult.subscriptions
+			});
+		}
+	}
+}
+
+
+// ===== GS_Subscription.gs =====
+
+/**
+ * Calls the external Express/Firebase API to check if the current user is active.
+ * Evaluates both Paid API tier and Local EDU tier.
+ * 
+ * @returns {object} { active: boolean, userType: string, expiry: string|null, nextBilling: string|null, subscriptions: object }
+ */
+function isActive_() {
+	// 1. Initialize a clean, default response object
+	const result = {
+		active: false,
+		userType: 'free',
+		expiry: null,
+		nextBilling: null,
+		subscriptions: {}
+	};
+
+	const rawEmail = Session.getEffectiveUser().getEmail();
+	if (!rawEmail) return result;
+
+	const email = rawEmail.trim().toLowerCase();
+
+	// 2. Attempt to fetch Paid Status from External Database
+	try {
+		const url = `${DB_BASE_URL}/${PROJECT_ID}/user/${encodeURIComponent(email)}`;
+		const response = UrlFetchApp.fetch(url, {
+			method: 'get',
+			headers: {
+				'x-api-key': DB_API_KEY
+			},
+			muteHttpExceptions: true
+		});
+
+		if (response.getResponseCode() === 200) {
+			const data = JSON.parse(response.getContentText());
+			result.nextBilling = (data.nextBilling === "null" || !data.nextBilling) ? null : data.nextBilling;
+			result.expiry = (data.expiry === "null" || !data.expiry) ? null : data.expiry;
+			result.active = data.status === 'active';
+			result.subscriptions = data.subscriptions || {};
+
+			if (result.active) result.userType = 'paid';
+		}
+	} catch (error) {
+		// Network or API failure. Fail silently.
+		// The object remains 'free' and will be evaluated for EDU below.
+	}
+
+	// 3. Evaluate Local EDU License (Runs whether the API succeeded or failed)
+	const props = PropertiesService.getUserProperties();
+	let eduExpiry = props.getProperty(OPENTEMPLY_EDU_LICENSE_EXPIRY);
+
+	// Migration: If new key doesn't exist, check for the old legacy key and migrate it
+	if (!eduExpiry) {
+		const legacyEduExpiry = props.getProperty('edu_license_expiry');
+		if (legacyEduExpiry) {
+			eduExpiry = legacyEduExpiry;
+			props.setProperty(OPENTEMPLY_EDU_LICENSE_EXPIRY, legacyEduExpiry);
+			props.deleteProperty('edu_license_expiry');
+		}
+	}
+
+	if (eduExpiry) {
+		const eduExpiryMs = Number(eduExpiry);
+
+		// Ensure it's a valid number and realistic timestamp
+		if (!isNaN(eduExpiryMs) && eduExpiryMs > 10000000000) {
+
+			if (eduExpiryMs > Date.now()) {
+				if (!result.active) result.userType = 'edu'; // Prioritize EDU label if they aren't fully paid
+				result.active = true; // Override to true if EDU is active
+			}
+
+			// ALWAYS add to subscriptions so it displays in your Billing & Subscriptions list
+			result.subscriptions['edu_license'] = {
+				provider: 'education',
+				expiry: new Date(eduExpiryMs).toISOString(),
+				nextBilling: null
+			};
+		} else {
+			// Self-heal: Clean up corrupted/test timestamps
+			props.deleteProperty(OPENTEMPLY_EDU_LICENSE_EXPIRY);
+			props.deleteProperty('edu_license_expiry');
+		}
+	}
+
+	return result;
+}
+
+function subscribeEduLicense(clientEmail) {
+	const rawServerEmail = Session.getEffectiveUser().getEmail();
+	const serverEmail = rawServerEmail ? rawServerEmail.trim().toLowerCase() : "";
+
+	// Security & Multiple Accounts Check
+	if (!clientEmail) {
+		throw new Error("Authentication error: Missing client email context. Please reload the dialog and try again.");
+	}
+
+	if (!serverEmail) {
+		throw new Error("Unable to retrieve your email address. If you are signed into multiple Google accounts, please try again in an Incognito/Private window.");
+	}
+
+	if (clientEmail.trim().toLowerCase() !== serverEmail) {
+		throw new Error("Multiple Google accounts detected! Google prevents verification when multiple accounts are signed in. Please use an Incognito/Private window or sign out of your other accounts.");
+	}
+
+	const email = serverEmail;
+	if (!email.includes("@")) {
+		throw new Error("Invalid email address.");
+	}
+
+	const domain = email.split("@")[1];
+
+	// Early check to block standard consumer Gmail accounts
+	if (domain === 'gmail.com' || domain === 'googlemail.com') {
+		throw new Error("Please sign in using your official educational institution email to claim this license. Standard Gmail accounts are not eligible.");
+	}
+
+	const response = UrlFetchApp.fetch(
+		SUPABASE_URL + "/rest/v1/rpc/find_institution", {
+			method: "post",
+			contentType: "application/json",
+			headers: {
+				apikey: SUPABASE_KEY,
+				Authorization: "Bearer " + SUPABASE_KEY
+			},
+			payload: JSON.stringify({
+				email_domain: domain
+			}),
+			muteHttpExceptions: true
+		}
+	);
+
+	if (response.getResponseCode() !== 200) {
+		throw new Error("Unable to reach verification server. Please try again later.");
+	}
+
+	const rows = JSON.parse(response.getContentText());
+
+	// If institution found and master switch (status) is 1 (Active)
+	if (rows.length && rows[0].status === 1) {
+		const oneYearMs = 365 * 24 * 60 * 60 * 1000;
+		const expiryMs = Date.now() + oneYearMs;
+
+		// Cache expiry timestamp in User Properties so we don't query Supabase again for a year
+		const props = PropertiesService.getUserProperties();
+		props.setProperty(OPENTEMPLY_EDU_LICENSE_EXPIRY, expiryMs.toString());
+		props.deleteProperty('edu_license_expiry'); // Ensure old key is completely wiped out
+
+		// ADD THIS: Clear the quota cache so the backend instantly recognizes the active EDU status
+		QuotaManager.clearCache();
+
+		return {
+			success: true,
+			expiry: expiryMs
+		};
+	} else {
+		throw new Error(`Your institutional email domain (${domain}) isn't recognized yet. Please submit a request using the link in the description below. After review, we'll add your institution so you can claim your free educational license.`);
+	}
+}
+
+function cancelUserSubscription(subId, provider) {
+	try {
+		if (provider.toLowerCase() !== "paypal") {
+			throw new Error("Unsupported provider.");
+		}
+
+		const payload = {
+			action: "usercancel",
+			subId
+		};
+
+		const options = {
+			method: "post",
+			contentType: "application/json",
+			payload: JSON.stringify(payload),
+			muteHttpExceptions: true
+		};
+
+		const response = UrlFetchApp.fetch(WEBHOOK_PAYPAL_URL, options);
+		const statusCode = response.getResponseCode();
+
+		if (statusCode < 200 || statusCode >= 300) {
+			console.error("PayPal cancellation failed:", {
+				statusCode,
+				body: response.getContentText()
+			});
+			throw new Error("Cancellation failed");
+		}
+
+		const result = JSON.parse(response.getContentText());
+
+		if (result.status !== "success") {
+			console.error("Unexpected PayPal response:", result);
+			throw new Error("Cancellation failed");
+		}
+
+		return {
+			success: true
+		};
+
+	} catch (err) {
+		console.error("cancelUserSubscription error:", err);
+
+		throw new Error("Unable to cancel subscription. Please contact support.");
+	}
+}
+
+
+// ===== HTML_PlanBilling.html =====
+
+<!DOCTYPE html>
+<html>
+<head>
+  <base target="_top">
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 20px; font-family: "Google Sans", Roboto, Arial, sans-serif;
+      background: #f8f9fa; color: #202124;
+    }
+    .container { display: flex; flex-direction: column; gap: 16px; }
+    .card { background: #fff; border: 1px solid #e0e3e7; border-radius: 12px; padding: 18px; box-shadow: 0 1px 2px rgba(60,64,67,.15); }
+    .title { font-size: 18px; font-weight: 500; margin-bottom: 18px; color: #202124; }
+    .sub-title { font-size: 15px; font-weight: 500; margin-bottom: 12px; border-bottom: 1px solid #f1f3f4; padding-bottom: 8px;}
+    .row { display: flex; justify-content: space-between; align-items: center; padding: 10px 0; border-bottom: 1px solid #f1f3f4; }
+    .row:last-child { border-bottom: none; }
+    .label { color: #5f6368; font-size: 13px; }
+    .value { font-size: 14px; font-weight: 500; color: #202124; }
+    .badge { display: inline-block; padding: 5px 12px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+    .badge.free { background: #f1f3f4; color: #5f6368; }
+    .badge.pro { background: #e8f0fe; color: #1967d2; }
+    
+    .usage-number { font-size: 20px; font-weight: 600; margin-bottom: 10px; color: #202124; }
+    .progress { width: 100%; height: 8px; background: #e8eaed; border-radius: 999px; overflow: hidden; margin-bottom: 10px; }
+    .progress-fill { height: 100%; border-radius: inherit; transition: width .3s ease; }
+    .caption { font-size: 12px; color: #5f6368; line-height: 1.5; }
+    
+    .button { margin-top: 18px; width: 100%; height: 40px; border: none; border-radius: 20px; background: #1a73e8; color: white; font-size: 14px; font-weight: 500; cursor: pointer; transition: .2s; }
+    .button:hover { background: #1558c0; box-shadow: 0 1px 3px rgba(26,115,232,.3); }
+    .button:active { transform: scale(.98); }
+    .button:disabled { opacity: .7; cursor: wait; }
+    
+    .cancel-btn { background: white; color: #d93025; border: 1px solid #d93025; height: 32px; border-radius: 16px; margin-top: 12px;}
+    .cancel-btn:hover { background: #fce8e6; box-shadow: none; }
+    
+    .success { color: #188038; font-weight: 600; font-size: 15px; }
+    .warning-box { background: #fef7e0; border: 1px solid #f9ab00; padding: 12px; border-radius: 8px; font-size: 12px; margin-bottom: 16px; color: #b06000; }
+  </style>
+</head>
+<body>
+
+<div class="container">
+
+  <!-- ACCOUNT OVERVIEW CARD -->
+  <div class="card">
+    <div class="title">Account Overview</div>
+    <div class="row">
+      <span class="label">Email</span>
+      <span class="value"><?= statusData.email ?></span>
+    </div>
+    <div class="row">
+      <span class="label">Global Status</span>
+      <? 
+        var eduSub = statusData.subscriptions && statusData.subscriptions['edu_license'];
+        var isEduActive = eduSub && new Date(eduSub.expiry).getTime() > new Date().getTime();
+        
+        if (statusData.isPro && !isEduActive) { 
+      ?>
+        <span class="badge pro">PRO</span>
+      <? } else if (isEduActive) { ?>
+        <span class="badge pro" style="background: #e6f4ea; color: #137333;">EDU</span>
+      <? } else { ?>
+        <span class="badge free">FREE</span>
+      <? } ?>
+    </div>
+  </div>
+
+  <!-- MONTHLY USAGE CARD -->
+  <div class="card">
+    <div class="title">Monthly Usage</div>
+
+    <? 
+      var eduSub = statusData.subscriptions && statusData.subscriptions['edu_license'];
+      var isEduActive = eduSub && new Date(eduSub.expiry).getTime() > new Date().getTime();
+      
+      if (statusData.isPro || isEduActive) { 
+    ?>
+      <div class="success">Unlimited labels</div>
+      <div class="caption" style="margin-top:10px;">
+        Your <?= isEduActive ? "Education" : "Pro" ?> subscription includes unlimited label generation.
+      </div>
+    <? } else {
+      var percent = Math.min(100, Math.round((statusData.used / statusData.limit) * 100));
+      var color = percent >= 90 ? "#d93025" : percent >= 70 ? "#f9ab00" : "#1e8e3e";
+    ?>
+      <div class="usage-number"><?= statusData.used ?> / <?= statusData.limit ?></div>
+      <div class="progress">
+        <div class="progress-fill" style="width:<?= percent ?>%; background:<?= color ?>;"></div>
+      </div>
+      <div class="caption" style="margin-bottom: 20px;">
+        <?= percent ?>% of your monthly quota used.<br>
+        Quota automatically resets on the 1st of every month.
+      </div>
+
+      <div id="upgradeSection">
+        <div style="margin-bottom: 16px;">
+          <button class="button" id="upgradeBtn" onclick="handleUpgradeClick()">
+            Upgrade to Pro
+          </button>
+          <div style="font-size: 11.5px; color: #5f6368; margin-top: 8px; line-height: 1.4;">
+            <strong>Business / Pro:</strong> Unlock unlimited label generation and premium features.
+          </div>
+        </div>
+
+        <div style="border-top: 1px solid #f1f3f4; padding-top: 16px;">
+          <button class="button btn-green" id="eduBtn" style="margin-top: 0;" onclick="handleEduClick()">
+            Verify & Claim Free License
+          </button>
+          <div style="font-size: 11.5px; color: #5f6368; margin-top: 8px; line-height: 1.4;">
+            <strong>Free for Education:</strong> 100% free for students and educators! Your license is valid for one year and can be renewed annually for free with a single click. Requires automatic validation of your institutional email domain. If your institution isn't recognized, <a href="<?!=FORM_EDU_INSTITUTION_APPROVAL?>" target="_blank" style="color: #1a73e8; text-decoration: none; font-weight: 500;">please click here to apply</a> and we will add it after review.
+          </div>
+        </div>
+      </div>
+    <? } ?>
+
+  </div>
+  
+  <!-- INDIVIDUAL SUBSCRIPTIONS (IF ANY EXIST) -->
+  <? 
+    var subs = statusData.subscriptions || {};
+    var subKeys = Object.keys(subs);
+    if (subKeys.length > 0) { 
+  ?>
+    <div class="card" id="billingCard">
+      <div class="title">Billing & Subscriptions</div>
+      
+      <? if (subKeys.length > 1) { ?>
+        <div class="warning-box">
+          <strong>Notice:</strong> You appear to have multiple subscriptions on this account. You can manage or cancel them individually below.
+        </div>
+      <? } ?>
+
+<? for (var i = 0; i < subKeys.length; i++) { 
+          var subId = subKeys[i];
+          var sub = subs[subId];
+          var providerName = sub.provider.charAt(0).toUpperCase() + sub.provider.slice(1);
+      ?>
+        
+        <div id="sub-<?= subId ?>" style="margin-bottom: 24px; padding: 12px; border: 1px solid #e0e3e7; border-radius: 8px; background: #fafafa;">
+          <div class="sub-title"><?= providerName ?> Subscription</div>
+          
+          <!-- CHANGE 1: Renamed to Subscription ID -->
+          <div class="row" style="border-bottom:none; padding: 4px 0;">
+            <span class="label">Subscription ID</span>
+            <span class="value" style="font-size: 11px; color:#5f6368;"><?= subId ?></span>
+          </div>
+
+          <? if (sub.nextBilling) { ?>
+            <!-- ACTIVE AUTO-RENEWING -->
+            <div class="row" style="border-bottom:none; padding: 4px 0;">
+              <span class="label">Renews on</span>
+              <span class="value"><?= new Date(sub.nextBilling).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) ?></span>
+            </div>
+            
+            <button class="button cancel-btn" id="cancel-<?= subId ?>" onclick="handleCancelClick('<?= subId ?>', '<?= sub.provider ?>')">
+              Cancel Auto-Renew
+            </button>
+
+          <? } else if (sub.expiry && new Date(sub.expiry).getTime() > new Date().getTime()) { ?>
+            <!-- CANCELED BUT STILL VALID -->
+            <div class="row" style="border-bottom:none; padding: 4px 0;">
+              <span class="label">Valid until</span>
+              <span class="value"><?= new Date(sub.expiry).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) ?></span>
+            </div>
+            <? if (subId === 'edu_license') { ?>
+              <div style="font-size: 12px; color: #d93025; font-weight: 500; margin-top: 8px;">You need to verify again after the expiry.</div>
+            <? } else { ?>
+              <div style="font-size: 12px; color: #d93025; font-weight: 500; margin-top: 8px;">Auto-renew is turned off.</div>
+            <? } ?>
+          
+          <? } else { ?>
+            
+            <!-- CHANGE 2: Shows the actual date it expired -->
+            <div class="row" style="border-bottom:none; padding: 4px 0;">
+              <span class="label">Expired on</span>
+              <span class="value" style="color: #d93025;">
+                <?= sub.expiry 
+                    ? new Date(sub.expiry).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) 
+                    : 'Canceled' ?>
+              </span>
+            </div>
+
+          <? } ?>
+        </div>
+
+      <? } ?>
+    </div>
+  <? } ?>
+
+</div>
+
+<script>
+function handleEduClick() {
+  const btn = document.getElementById("eduBtn");
+  btn.disabled = true;
+  btn.textContent = "Verifying...";
+
+  google.script.run
+    .withSuccessHandler(function (res) {
+      alert("Congratulations! Education license verified successfully!");
+      
+      // 1. Change FREE badge to EDU badge
+      const badge = document.querySelector('.badge.free');
+      if (badge) {
+        badge.className = 'badge pro';
+        badge.style.background = '#e6f4ea';
+        badge.style.color = '#137333';
+        badge.textContent = 'EDU';
+      }
+
+      // 2. Update Monthly Usage section
+      const usageNumber = document.querySelector('.usage-number');
+      if (usageNumber) {
+        usageNumber.className = 'success';
+        usageNumber.textContent = 'Unlimited labels';
+        usageNumber.style.fontSize = '15px';
+        usageNumber.style.fontWeight = '600';
+      }
+      
+      const progressBar = document.querySelector('.progress');
+      if (progressBar) progressBar.remove();
+      
+      const caption = document.querySelector('.caption');
+      if (caption) {
+        caption.innerHTML = 'Your Education subscription includes unlimited label generation.';
+        caption.style.marginTop = '10px';
+      }
+
+      // Remove the entire upgrade section (buttons + descriptions + separators)
+      const upgradeSection = document.getElementById('upgradeSection');
+      if (upgradeSection) upgradeSection.remove();
+
+      // 3. Dynamically update or inject the EDU Subscription details
+      const expiryDate = new Date(res.expiry).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+      
+      const eduInnerContent = `
+        <div class="sub-title">Education Subscription</div>
+        <div class="row" style="border-bottom:none; padding: 4px 0;">
+          <span class="label">Subscription ID</span>
+          <span class="value" style="font-size: 11px; color:#5f6368;">edu_license</span>
+        </div>
+        <div class="row" style="border-bottom:none; padding: 4px 0;">
+          <span class="label">Valid until</span>
+          <span class="value">${expiryDate}</span>
+        </div>
+        <div style="font-size: 12px; color: #d93025; font-weight: 500; margin-top: 8px;">
+          You need to verify again after the expiry.
+        </div>
+      `;
+
+      const existingEduBlock = document.getElementById('sub-edu_license');
+      
+      if (existingEduBlock) {
+        // If the block exists (was expired), just update its content!
+        existingEduBlock.innerHTML = eduInnerContent;
+      } else {
+        // If it doesn't exist, check if the Billing Card exists
+        let billingCard = document.getElementById('billingCard');
+        if (!billingCard) {
+          // Create the billing card if they had zero subscriptions previously
+          billingCard = document.createElement('div');
+          billingCard.className = 'card';
+          billingCard.id = 'billingCard';
+          billingCard.innerHTML = '<div class="title">Billing & Subscriptions</div>';
+          document.querySelector('.container').appendChild(billingCard);
+        }
+        
+        // Append the new EDU block to the billing card
+        const newEduBlock = document.createElement('div');
+        newEduBlock.id = 'sub-edu_license';
+        newEduBlock.style.cssText = 'margin-bottom: 24px; padding: 12px; border: 1px solid #e0e3e7; border-radius: 8px; background: #fafafa;';
+        newEduBlock.innerHTML = eduInnerContent;
+        billingCard.appendChild(newEduBlock);
+      }
+    })
+    .withFailureHandler(function (err) {
+      btn.disabled = false;
+      btn.textContent = "Verify & Claim Free License";
+      alert(err.message || "Failed to verify education license.");
+    })
+    .subscribeEduLicense("<?=USER?>");
+}
+
+function handleUpgradeClick() {
+  const btn = document.getElementById("upgradeBtn");
+  btn.textContent = "Opening...";
+  
+  // Attempt to open the URL directly in a new Chrome tab
+  const newTab = window.open('<?!=URL_PRICING?>', '_blank');
+  
+  // Detect if the browser blocked the popup
+  if (!newTab || newTab.closed || typeof newTab.closed === 'undefined') {
+    alert("Popup blocked! Please allow popups for this site or visit the page manually at: <?!=URL_PRICING?>");
+  }
+  
+  // Revert the button text after a short delay
+  setTimeout(function() {
+    btn.textContent = "Upgrade to Pro";
+  }, 1500);
+}
+
+function handleCancelClick(subId, provider) {
+  const confirmMsg = `Are you sure you want to cancel your ${provider} subscription?\nYou will continue to have access until your expiry date.`;
+  
+  if (!confirm(confirmMsg)) return;
+
+  const btn = document.getElementById("cancel-" + subId);
+  btn.disabled = true;
+  btn.textContent = "Canceling...";
+
+  // TODO: Create a google.script.run function (e.g., cancelSubscriptionAPI) 
+  // that passes the subId and provider to your Cloud Function to officially cancel it.
+  
+  google.script.run
+    .withSuccessHandler(function() {
+      const status = document.createElement("div");
+      status.style.marginTop = "10px";
+      status.style.fontSize = "12px";
+      status.style.color = "#d93025";
+      status.style.fontWeight = "500";
+      status.textContent = "Cancellation submitted.";
+
+      btn.replaceWith(status);
+
+      alert(`Your cancellation request has been submitted. Please check your email in a few minutes for a confirmation. If you don't receive it, please contact us at <?!=EMAIL_SUPPORT?>`);
+
+      google.script.run.showSidebar();
+    })
+    .withFailureHandler(function(err) {
+      alert("Failed to cancel your subscription. Please contact us at <?!=EMAIL_SUPPORT?>.");
+      btn.disabled = false;
+      btn.textContent = "Cancel Auto-Renew";
+    })
+    .cancelUserSubscription(subId, provider);
+}
+</script>
+
+</body>
+</html>
